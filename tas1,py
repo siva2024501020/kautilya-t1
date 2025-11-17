@@ -1,0 +1,273 @@
+"""
+Twitter API Semantic Search Engine
+Kautilya ML Talent Challenge - Task 1
+
+Usage:
+    python semantic_search.py --query "How do I fetch tweets with expansions?"
+    python semantic_search.py --query "rate limits" --top_k 5
+"""
+
+import json
+import argparse
+import numpy as np
+from pathlib import Path
+from typing import List, Dict, Tuple
+import re
+
+# Using sentence-transformers for embeddings (install: pip install sentence-transformers)
+try:
+    from sentence_transformers import SentenceTransformer
+except ImportError:
+    print("Please install: pip install sentence-transformers")
+    exit(1)
+
+# Optional: FAISS for efficient similarity search (install: pip install faiss-cpu)
+try:
+    import faiss
+    FAISS_AVAILABLE = True
+except ImportError:
+    FAISS_AVAILABLE = False
+
+
+class DocumentChunker:
+    """Intelligently chunks API documentation into semantic units"""
+    
+    def __init__(self, chunk_size: int = 512, overlap: int = 50):
+        self.chunk_size = chunk_size
+        self.overlap = overlap
+    
+    def chunk_postman_collection(self, collection: Dict) -> List[Dict]:
+        """Extract and chunk documentation from Postman collection"""
+        chunks = []
+        
+        # Process collection info
+        if 'info' in collection:
+            info = collection['info']
+            chunks.append({
+                'type': 'collection_info',
+                'name': info.get('name', ''),
+                'description': info.get('description', ''),
+                'text': f"{info.get('name', '')}\n{info.get('description', '')}",
+                'metadata': {'source': 'collection_info'}
+            })
+        
+        # Process items (endpoints)
+        if 'item' in collection:
+            self._process_items(collection['item'], chunks, path=[])
+        
+        return chunks
+    
+    def _process_items(self, items: List, chunks: List[Dict], path: List[str]):
+        """Recursively process Postman items"""
+        for item in items:
+            current_path = path + [item.get('name', '')]
+            
+            # If item has sub-items, recurse
+            if 'item' in item:
+                self._process_items(item['item'], chunks, current_path)
+            
+            # Process request documentation
+            if 'request' in item:
+                chunk = self._extract_request_info(item, current_path)
+                if chunk:
+                    chunks.append(chunk)
+    
+    def _extract_request_info(self, item: Dict, path: List[str]) -> Dict:
+        """Extract comprehensive information from a request"""
+        request = item.get('request', {})
+        
+        # Build comprehensive text
+        parts = []
+        
+        # Endpoint name and path
+        name = item.get('name', '')
+        parts.append(f"Endpoint: {name}")
+        parts.append(f"Category: {' > '.join(path)}")
+        
+        # Description
+        if 'description' in request:
+            parts.append(f"Description: {request['description']}")
+        
+        # Method and URL
+        method = request.get('method', '')
+        url = request.get('url', {})
+        if isinstance(url, dict):
+            raw_url = url.get('raw', '')
+        else:
+            raw_url = str(url)
+        parts.append(f"Method: {method} {raw_url}")
+        
+        # URL parameters
+        if isinstance(url, dict) and 'query' in url:
+            params = []
+            for param in url.get('query', []):
+                param_name = param.get('key', '')
+                param_desc = param.get('description', '')
+                params.append(f"  - {param_name}: {param_desc}")
+            if params:
+                parts.append("Query Parameters:\n" + "\n".join(params))
+        
+        # Headers
+        if 'header' in request:
+            headers = [h.get('key', '') for h in request['header']]
+            if headers:
+                parts.append(f"Headers: {', '.join(headers)}")
+        
+        # Body
+        if 'body' in request:
+            body = request['body']
+            if 'raw' in body:
+                parts.append(f"Request Body: {body['raw'][:200]}")
+        
+        # Response examples
+        if 'response' in item:
+            parts.append(f"Response examples available: {len(item['response'])}")
+        
+        text = "\n".join(parts)
+        
+        return {
+            'type': 'endpoint',
+            'name': name,
+            'path': ' > '.join(path),
+            'method': method,
+            'url': raw_url,
+            'text': text,
+            'metadata': {
+                'endpoint_name': name,
+                'category_path': path,
+                'method': method
+            }
+        }
+
+
+class SemanticSearchEngine:
+    """Semantic search engine using embeddings and vector similarity"""
+    
+    def __init__(self, model_name: str = 'all-MiniLM-L6-v2'):
+        """
+        Initialize with a sentence transformer model.
+        all-MiniLM-L6-v2: Fast and efficient (default)
+        all-mpnet-base-v2: Higher quality, slower
+        """
+        print(f"Loading embedding model: {model_name}...")
+        self.model = SentenceTransformer(model_name)
+        self.chunks = []
+        self.embeddings = None
+        self.index = None
+    
+    def index_documents(self, chunks: List[Dict]):
+        """Create embeddings and build search index"""
+        self.chunks = chunks
+        texts = [chunk['text'] for chunk in chunks]
+        
+        print(f"Creating embeddings for {len(texts)} chunks...")
+        self.embeddings = self.model.encode(texts, show_progress_bar=True)
+        
+        # Build FAISS index if available, otherwise use numpy
+        if FAISS_AVAILABLE:
+            print("Building FAISS index...")
+            dimension = self.embeddings.shape[1]
+            self.index = faiss.IndexFlatIP(dimension)  # Inner product (cosine similarity)
+            # Normalize for cosine similarity
+            faiss.normalize_L2(self.embeddings)
+            self.index.add(self.embeddings)
+        else:
+            print("FAISS not available, using numpy for search")
+            # Normalize for cosine similarity
+            norms = np.linalg.norm(self.embeddings, axis=1, keepdims=True)
+            self.embeddings = self.embeddings / norms
+    
+    def search(self, query: str, top_k: int = 5) -> List[Tuple[Dict, float]]:
+        """Search for top-k most relevant chunks"""
+        # Encode query
+        query_embedding = self.model.encode([query])
+        
+        if FAISS_AVAILABLE and self.index:
+            # FAISS search
+            faiss.normalize_L2(query_embedding)
+            scores, indices = self.index.search(query_embedding, top_k)
+            results = [
+                (self.chunks[idx], float(score))
+                for idx, score in zip(indices[0], scores[0])
+            ]
+        else:
+            # Numpy cosine similarity
+            query_norm = query_embedding / np.linalg.norm(query_embedding)
+            similarities = np.dot(self.embeddings, query_norm.T).flatten()
+            top_indices = np.argsort(similarities)[::-1][:top_k]
+            results = [
+                (self.chunks[idx], float(similarities[idx]))
+                for idx in top_indices
+            ]
+        
+        return results
+
+
+def load_postman_collection(file_path: str) -> Dict:
+    """Load Postman collection JSON file"""
+    with open(file_path, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Semantic Search on Twitter API Documentation')
+    parser.add_argument('--query', type=str, required=True, help='Search query')
+    parser.add_argument('--top_k', type=int, default=5, help='Number of results to return')
+    parser.add_argument('--collection', type=str, 
+                       default='postman-twitter-api/Twitter-API-v2.postman_collection.json',
+                       help='Path to Postman collection file')
+    parser.add_argument('--model', type=str, default='all-MiniLM-L6-v2',
+                       help='Sentence transformer model name')
+    
+    args = parser.parse_args()
+    
+    # Load collection
+    print(f"Loading Postman collection from: {args.collection}")
+    try:
+        collection = load_postman_collection(args.collection)
+    except FileNotFoundError:
+        print(f"Error: Collection file not found at {args.collection}")
+        print("Please clone: git clone https://github.com/xdevplatform/postman-twitter-api")
+        return
+    
+    # Chunk documents
+    print("Chunking documentation...")
+    chunker = DocumentChunker()
+    chunks = chunker.chunk_postman_collection(collection)
+    print(f"Created {len(chunks)} documentation chunks")
+    
+    # Build search engine
+    search_engine = SemanticSearchEngine(model_name=args.model)
+    search_engine.index_documents(chunks)
+    
+    # Perform search
+    print(f"\nSearching for: '{args.query}'")
+    results = search_engine.search(args.query, top_k=args.top_k)
+    
+    # Format output as JSON
+    output = {
+        'query': args.query,
+        'top_k': args.top_k,
+        'results': [
+            {
+                'rank': i + 1,
+                'score': score,
+                'type': chunk['type'],
+                'name': chunk.get('name', ''),
+                'path': chunk.get('path', ''),
+                'method': chunk.get('method', ''),
+                'url': chunk.get('url', ''),
+                'text': chunk['text'],
+                'metadata': chunk.get('metadata', {})
+            }
+            for i, (chunk, score) in enumerate(results)
+        ]
+    }
+    
+    # Print JSON to stdout
+    print("\n" + "="*80)
+    print(json.dumps(output, indent=2))
+
+
+if __name__ == '__main__':
+    main()
